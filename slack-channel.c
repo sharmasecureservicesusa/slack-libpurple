@@ -60,13 +60,13 @@ SlackChannel *slack_channel_set(SlackAccount *sa, json_value *json, SlackChannel
 
 	SlackChannel *chan = g_hash_table_lookup(sa->channels, id);
 
-	     if (json_get_prop_boolean(json, "is_archived", FALSE))
+	if      (json_get_prop_boolean(json, "is_archived", FALSE))
 		type = SLACK_CHANNEL_DELETED;
-	else if (json_get_prop_boolean(json, "is_mpim", FALSE))
+	else if (json_get_prop_boolean(json, "is_mpim", FALSE) || type >= SLACK_CHANNEL_MPIM)
 		type = SLACK_CHANNEL_MPIM;
-	else if (json_get_prop_boolean(json, "is_group", FALSE))
+	else if (json_get_prop_boolean(json, "is_group", FALSE) || type >= SLACK_CHANNEL_GROUP)
 		type = SLACK_CHANNEL_GROUP;
-	else if (json_get_prop_boolean(json, "is_member", FALSE) || json_get_prop_boolean(json, "is_general", FALSE))
+	else if (json_get_prop_boolean(json, "is_member", FALSE) || json_get_prop_boolean(json, "is_general", FALSE) || type >= SLACK_CHANNEL_MEMBER)
 		type = SLACK_CHANNEL_MEMBER;
 	else if (json_get_prop_boolean(json, "is_channel", FALSE))
 		type = SLACK_CHANNEL_PUBLIC;
@@ -179,7 +179,7 @@ static gboolean channels_members_cb(SlackAccount *sa, gpointer data, json_value 
 	json_value *metadata = json_get_prop_type(json, "response_metadata", object);
 	char *next_cursor = json_get_prop_strptr(metadata, "next_cursor");
 	if (strcmp(next_cursor, "")) {
-		slack_api_get(sa, channels_members_cb, chan, "conversations.members", "channel", chan->object.id, "cursor", next_cursor, NULL);
+		slack_api_post(sa, channels_members_cb, chan, "conversations.members", "channel", chan->object.id, "cursor", next_cursor, NULL);
 	}
 
 	return FALSE;
@@ -206,9 +206,9 @@ static gboolean channels_info_cb(SlackAccount *sa, gpointer data, json_value *js
 	}
 
 	if (purple_account_get_bool(sa->account, "channel_members", TRUE))
-		slack_api_get(sa, channels_members_cb, chan, "conversations.members", "channel", chan->object.id, NULL);
+		slack_api_post(sa, channels_members_cb, chan, "conversations.members", "channel", chan->object.id, NULL);
 
-	if (purple_account_get_bool(sa->account, "get_history", FALSE)) {
+	if (purple_account_get_bool(sa->account, "open_history", FALSE)) {
 		slack_get_history_unread(sa, &chan->object, json);
 	}
 	return FALSE;
@@ -225,7 +225,7 @@ void slack_chat_open(SlackAccount *sa, SlackChannel *chan) {
 
 	serv_got_joined_chat(sa->gc, chan->cid, chan->object.name);
 
-	slack_api_get(sa, channels_info_cb, GINT_TO_POINTER(chan->type), "conversations.info", "channel", chan->object.id, NULL);
+	slack_api_post(sa, channels_info_cb, GINT_TO_POINTER(chan->type), "conversations.info", "channel", chan->object.id, NULL);
 }
 
 static gboolean channels_join_cb(SlackAccount *sa, gpointer data, json_value *json, const char *error) {
@@ -259,17 +259,21 @@ void slack_join_chat(PurpleConnection *gc, GHashTable *info) {
 	if (*name == '#')
 		name++;
 	SlackChannel *chan = g_hash_table_lookup(sa->channel_names, name);
-	if (chan)
-		g_object_ref(chan);
+	if (!chan)
+	{
+		/* TODO: should do a better lookup now that conversations.join doesn't take name */
+		purple_notify_error(gc, "Join chat", "Channel not found", name);
+		return;
+	}
+
 	struct join_channel *join = g_new0(struct join_channel, 1);
-	if (chan)
-		join->chan = g_object_ref(chan);
+	join->chan = g_object_ref(chan);
 	join->name = g_strdup(name);
 
-	if (chan && chan->type >= SLACK_CHANNEL_MEMBER)
+	if (chan->type >= SLACK_CHANNEL_MEMBER)
 		channels_join_cb(sa, join, NULL, NULL);
 	else
-		slack_api_post(sa, channels_join_cb, join, "converstations.join", "name", name, NULL);
+		slack_api_post(sa, channels_join_cb, join, "conversations.join", "channel", chan->object.id, NULL);
 }
 
 void slack_chat_leave(PurpleConnection *gc, int cid) {
@@ -283,7 +287,6 @@ void slack_chat_leave(PurpleConnection *gc, int cid) {
 
 struct send_chat {
 	SlackChannel *chan;
-	int cid;
 	PurpleMessageFlags flags;
 };
 
@@ -310,15 +313,45 @@ static void send_chat_cb(SlackAccount *sa, gpointer data, json_value *json, cons
 	send->chan->object.last_sent = g_strdup(tss);
 
 	/* if we've already received this sent message, don't re-display it (#79) */
-	if (slack_ts_cmp(tss, send->chan->object.last_mesg) != 0) {
+	if (slack_ts_cmp(tss, send->chan->object.last_mesg) > 0) {
 		GString *html = g_string_new(NULL);
 		slack_json_to_html(html, sa, json, &send->flags);
 		time_t mt = slack_parse_time(ts);
-		serv_got_chat_in(sa->gc, send->cid, purple_connection_get_display_name(sa->gc), send->flags, html->str, mt);
+		serv_got_chat_in(sa->gc, send->chan->cid, purple_connection_get_display_name(sa->gc), send->flags, html->str, mt);
 		g_string_free(html, TRUE);
 	}
 
 	send_chat_free(send);
+}
+
+static gboolean send_chat_api_cb(SlackAccount *sa, gpointer data, json_value *json, const char *error) {
+	send_chat_cb(sa, data, json, error);
+	return FALSE;
+}
+
+int slack_channel_send(SlackAccount *sa, SlackChannel *chan, const char *msg, PurpleMessageFlags flags, const char *thread) {
+	gchar *m = slack_html_to_message(sa, msg, flags);
+	glong mlen = g_utf8_strlen(m, 16384);
+	if (mlen > 4000)
+		return -E2BIG;
+
+	struct send_chat *send = g_new(struct send_chat, 1);
+	send->chan = g_object_ref(chan);
+	send->flags = flags;
+
+	if (thread)
+		slack_api_post(sa, send_chat_api_cb, send, "chat.postMessage", "channel", chan->object.id, "text", m,
+				"thread_ts", thread, "as_user", "true", NULL);
+	else {
+		GString *channel = append_json_string(g_string_new(NULL), chan->object.id);
+		GString *text = append_json_string(g_string_new(NULL), m);
+		slack_rtm_send(sa, send_chat_cb, send, "message", "channel", channel->str, "text", text->str, NULL);
+		g_string_free(channel, TRUE);
+		g_string_free(text, TRUE);
+	}
+	g_free(m);
+
+	return 1;
 }
 
 int slack_chat_send(PurpleConnection *gc, int cid, const char *msg, PurpleMessageFlags flags) {
@@ -328,24 +361,7 @@ int slack_chat_send(PurpleConnection *gc, int cid, const char *msg, PurpleMessag
 	if (!chan)
 		return -ENOENT;
 
-	gchar *m = slack_html_to_message(sa, msg, flags);
-	glong mlen = g_utf8_strlen(m, 16384);
-	if (mlen > 4000)
-		return -E2BIG;
-
-	struct send_chat *send = g_new(struct send_chat, 1);
-	send->chan = g_object_ref(chan);
-	send->cid = cid;
-	send->flags = flags;
-
-	GString *channel = append_json_string(g_string_new(NULL), chan->object.id);
-	GString *text = append_json_string(g_string_new(NULL), m);
-	slack_rtm_send(sa, send_chat_cb, send, "message", "channel", channel->str, "text", text->str, NULL);
-	g_string_free(channel, TRUE);
-	g_string_free(text, TRUE);
-	g_free(m);
-
-	return 1;
+	return slack_channel_send(sa, chan, msg, flags, NULL);
 }
 
 void slack_member_joined_channel(SlackAccount *sa, json_value *json, gboolean joined) {

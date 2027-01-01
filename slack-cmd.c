@@ -5,8 +5,9 @@
 #include "slack-message.h"
 #include "slack-conversation.h"
 #include "slack-cmd.h"
+#include "slack-thread.h"
 
-/* really all commands are handled server-side, but OPT_PROTO_SLACK_COMMANDS_NATIVE doesn't quite work right (when the same command is registered for other things), so we defensively register a trivial handler for at least all the builtin commands.
+/* really most commands are handled server-side, but OPT_PROTO_SLACK_COMMANDS_NATIVE doesn't quite work right (when the same command is registered for other things), so we defensively register a trivial handler for at least all the builtin commands.
  * copied from https://get.slack.help/hc/en-us/articles/201259356-using-slash-commands */
 static const char *slack_cmds[] = {
 	"me [your text]:  Display italicized action text, e.g. \"/me does a dance\" will display as \"does a dance\"",
@@ -82,6 +83,21 @@ static PurpleCmdRet send_cmd(PurpleConversation *conv, const gchar *cmd, gchar *
 	return PURPLE_CMD_RET_OK;
 }
 
+static PurpleCmdRet cmd_history(PurpleConversation *conv, const gchar *cmd, gchar **args, gchar **error, void *data) {
+	SlackAccount *sa = get_slack_account(conv->account);
+	if (!sa)
+		return PURPLE_CMD_RET_FAILED;
+
+	/* TODO: handle timestamp */
+	SlackObject *obj = slack_conversation_get_conversation(sa, conv);
+	if (args && args[0])
+		slack_get_history(sa, obj, NULL, g_ascii_strtoull(args[0], NULL, 0), NULL, FALSE);
+	else
+		slack_get_conversation_unread(sa, obj);
+
+	return PURPLE_CMD_RET_OK;
+}
+
 static PurpleCmdRet cmd_edit(PurpleConversation *conv, const gchar *cmd, gchar **args, gchar **error, void *data) {
 	SlackAccount *sa = get_slack_account(conv->account);
 	if (!sa)
@@ -112,13 +128,43 @@ static PurpleCmdRet cmd_delete(PurpleConversation *conv, const gchar *cmd, gchar
 	return PURPLE_CMD_RET_OK;
 }
 
+static PurpleCmdRet cmd_thread(PurpleConversation *conv, const gchar *cmd, gchar **args, gchar **error, void *data) {
+	SlackAccount *sa = get_slack_account(conv->account);
+	if (!sa)
+		return PURPLE_CMD_RET_FAILED;
+
+	SlackObject *obj = slack_conversation_get_conversation(sa, conv);
+	if (!obj) {
+		return PURPLE_CMD_RET_FAILED;
+	}
+
+	slack_thread_post_to_timestamp(sa, obj, args[0]);
+
+	return PURPLE_CMD_RET_OK;
+}
+
+static PurpleCmdRet cmd_getthread(PurpleConversation *conv, const gchar *cmd, gchar **args, gchar **error, void *data) {
+	SlackAccount *sa = get_slack_account(conv->account);
+	if (!sa)
+		return PURPLE_CMD_RET_FAILED;
+
+	SlackObject *obj = slack_conversation_get_conversation(sa, conv);
+	if (!obj) {
+		return PURPLE_CMD_RET_FAILED;
+	}
+
+	slack_thread_get_replies(sa, obj, args[0]);
+
+	return PURPLE_CMD_RET_OK;
+}
+
 static GSList *commands = NULL;
 
 void slack_cmd_register() {
-	const char **cmdp = slack_cmds;
+	const char **cmdp;
 	char cmdbuf[16] = "";
 	PurpleCmdId id;
-	while (*cmdp) {
+	for (cmdp = slack_cmds; *cmdp; cmdp++) {
 		const char *cmd = *cmdp;
 		unsigned i = 0;
 		for (i = 0; cmd[i] != ' ' && cmd[i] != ':' && cmd[i] && i < sizeof(cmdbuf)-1; i++)
@@ -128,8 +174,15 @@ void slack_cmd_register() {
 		id = purple_cmd_register(cmdbuf, "s", PURPLE_CMD_P_PRPL, PURPLE_CMD_FLAG_CHAT | PURPLE_CMD_FLAG_IM | PURPLE_CMD_FLAG_PRPL_ONLY | PURPLE_CMD_FLAG_ALLOW_WRONG_ARGS,
 				SLACK_PLUGIN_ID, send_cmd, cmd, NULL);
 		commands = g_slist_prepend(commands, GUINT_TO_POINTER(id));
-		cmdp++;
 	}
+
+	id = purple_cmd_register("history", "w", PURPLE_CMD_P_PRPL, PURPLE_CMD_FLAG_IM | PURPLE_CMD_FLAG_CHAT | PURPLE_CMD_FLAG_PRPL_ONLY,
+			SLACK_PLUGIN_ID, cmd_history, "history [count]: fetch count previous messages", NULL);
+	commands = g_slist_prepend(commands, GUINT_TO_POINTER(id));
+
+	id = purple_cmd_register("history", "", PURPLE_CMD_P_PRPL, PURPLE_CMD_FLAG_IM | PURPLE_CMD_FLAG_CHAT | PURPLE_CMD_FLAG_PRPL_ONLY,
+			SLACK_PLUGIN_ID, cmd_history, "history: fetch unread previous messages", NULL);
+	commands = g_slist_prepend(commands, GUINT_TO_POINTER(id));
 
 	id = purple_cmd_register("edit", "s", PURPLE_CMD_P_PRPL, PURPLE_CMD_FLAG_IM | PURPLE_CMD_FLAG_CHAT | PURPLE_CMD_FLAG_PRPL_ONLY,
 			SLACK_PLUGIN_ID, cmd_edit, "edit [new message]: edit your last message to be new message", NULL);
@@ -138,6 +191,20 @@ void slack_cmd_register() {
 	id = purple_cmd_register("delete", "", PURPLE_CMD_P_PRPL, PURPLE_CMD_FLAG_IM | PURPLE_CMD_FLAG_CHAT | PURPLE_CMD_FLAG_PRPL_ONLY,
 			SLACK_PLUGIN_ID, cmd_delete, "delete: remove your last message", NULL);
 	commands = g_slist_prepend(commands, GUINT_TO_POINTER(id));
+
+	static const char *thread_cmds[] = {"thread", "th", NULL};
+	for (cmdp = thread_cmds; *cmdp; cmdp++) {
+		id = purple_cmd_register(*cmdp, "s", PURPLE_CMD_P_PRPL, PURPLE_CMD_FLAG_IM | PURPLE_CMD_FLAG_CHAT | PURPLE_CMD_FLAG_PRPL_ONLY,
+			SLACK_PLUGIN_ID, cmd_thread, "thread|th [thread-timestamp] [message]: post message in a thread, where thread-timestamp matches the configured display format", NULL);
+		commands = g_slist_prepend(commands, GUINT_TO_POINTER(id));
+	}
+
+	static const char *getthread_cmds[] = {"getthread", "gth", NULL};
+	for (cmdp = getthread_cmds; *cmdp; cmdp++) {
+		id = purple_cmd_register(*cmdp, "s", PURPLE_CMD_P_PRPL, PURPLE_CMD_FLAG_IM | PURPLE_CMD_FLAG_CHAT | PURPLE_CMD_FLAG_PRPL_ONLY,
+			SLACK_PLUGIN_ID, cmd_getthread, "getthread|gth [thread-timestamp]: fetch messages in a thread, where thread-timestamp matches the configured display format", NULL);
+		commands = g_slist_prepend(commands, GUINT_TO_POINTER(id));
+	}
 }
 
 void slack_cmd_unregister() {

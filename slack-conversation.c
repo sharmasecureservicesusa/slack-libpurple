@@ -3,19 +3,20 @@
 #include "slack-json.h"
 #include "slack-api.h"
 #include "slack-channel.h"
+#include "slack-message.h"
 #include "slack-im.h"
 #include "slack-message.h"
 #include "slack-conversation.h"
 
 static SlackObject *conversation_update(SlackAccount *sa, json_value *json) {
 	if (json_get_prop_boolean(json, "is_im", FALSE))
-		return (SlackObject*)slack_im_set(sa, json, &json_value_none, FALSE);
+		return (SlackObject*)slack_im_set(sa, json, NULL, TRUE, FALSE);
 	else
 		return (SlackObject*)slack_channel_set(sa, json, SLACK_CHANNEL_UNKNOWN);
 }
 
 #define CONVERSATIONS_LIST_CALL(sa, ARGS...) \
-	slack_api_get(sa, conversations_list_cb, NULL, "conversations.list", "types", "public_channel,private_channel,mpim,im", "exclude_archived", "true", SLACK_PAGINATE_LIMIT, ##ARGS, NULL)
+	slack_api_post(sa, conversations_list_cb, NULL, "conversations.list", "types", "public_channel,private_channel,mpim,im", "exclude_archived", "true", SLACK_PAGINATE_LIMIT_ARG, ##ARGS, NULL)
 
 static gboolean conversations_list_cb(SlackAccount *sa, gpointer data, json_value *json, const char *error) {
 	json_value *chans = json_get_prop_type(json, "channels", array);
@@ -37,9 +38,70 @@ static gboolean conversations_list_cb(SlackAccount *sa, gpointer data, json_valu
 }
 
 void slack_conversations_load(SlackAccount *sa) {
-	g_hash_table_remove_all(sa->channels);
-	g_hash_table_remove_all(sa->ims);
+	// g_hash_table_remove_all(sa->channels);
+	// g_hash_table_remove_all(sa->ims);
 	CONVERSATIONS_LIST_CALL(sa);
+}
+
+static inline void conversation_counts_check_unread(SlackAccount *sa, SlackObject *conv, json_value *json, gboolean load_history) {
+	if (!conv || !load_history)
+		return;
+	gboolean has_unreads = FALSE;
+	if (json_get_prop_val(json, "has_unreads", boolean, FALSE) ||
+			json_get_prop_val(json, "unread_count", integer, 0) > 0)
+		has_unreads = TRUE;
+	if (!has_unreads || json_get_prop_val(json, "is_muted", boolean, FALSE))
+		return;
+	const char *since = json_get_prop_strptr(json, "last_read");
+	if (!since)
+		return;
+	slack_get_history(sa, conv, since, /* TODO pagination */ SLACK_HISTORY_LIMIT_COUNT, NULL, FALSE);
+}
+
+static inline void conversation_counts_channels(SlackAccount *sa, json_value *json, const char *prop, SlackChannelType type, gboolean load_history) {
+	json_value *chans = json_get_prop_type(json, prop, array);
+	if (!chans)
+		return;
+	for (unsigned i = 0; i < chans->u.array.length; i++) {
+		json_value *j = chans->u.array.values[i];
+		SlackChannel *chan = slack_channel_set(sa, j, type);
+		conversation_counts_check_unread(sa, (SlackObject *)chan, j, load_history);
+	}
+}
+
+static gboolean conversation_counts_cb(SlackAccount *sa, gpointer data, json_value *json, const char *error) {
+	if (error) {
+		purple_connection_error_reason(sa->gc,
+				PURPLE_CONNECTION_ERROR_NETWORK_ERROR, error);
+		return FALSE;
+	}
+
+	gboolean load_history = purple_account_get_bool(sa->account, "connect_history", FALSE);
+
+	json_value *ims = json_get_prop_type(json, "ims", array);
+	for (unsigned i = 0; i < ims->u.array.length; i++) {
+		json_value *im = ims->u.array.values[i];
+		const char *user_id = json_get_prop_strptr(im, "user_id");
+		if (!user_id)
+			continue;
+		/* hopefully this is the right name? */
+		SlackUser *user = slack_user_set(sa, user_id, json_get_prop_strptr(im, "name"));
+		slack_im_set(sa, im, user, TRUE, FALSE);
+		conversation_counts_check_unread(sa, (SlackObject *)user, im, load_history);
+	}
+
+	load_history = load_history && purple_account_get_bool(sa->account, "open_history", FALSE);
+	conversation_counts_channels(sa, json, "channels", SLACK_CHANNEL_PUBLIC, load_history);
+	conversation_counts_channels(sa, json, "groups", SLACK_CHANNEL_GROUP, load_history);
+	conversation_counts_channels(sa, json, "mpims", SLACK_CHANNEL_MPIM, load_history);
+
+	slack_login_step(sa);
+	return FALSE;
+}
+
+void slack_conversation_counts(SlackAccount *sa) {
+	/* Private API, not documented. Found by EionRobb (Github). */
+	slack_api_post(sa, conversation_counts_cb, NULL, "users.counts", "mpim_aware", "true", "only_relevant_ims", "true", "simple_unreads", "true", NULL);
 }
 
 SlackObject *slack_conversation_get_conversation(SlackAccount *sa, PurpleConversation *conv) {
@@ -96,7 +158,7 @@ void slack_conversation_retrieve(SlackAccount *sa, const char *sid, SlackConvers
 	struct conversation_retrieve *lookup = g_new(struct conversation_retrieve, 1);
 	lookup->cb = cb;
 	lookup->data = data;
-	slack_api_get(sa, conversation_retrieve_cb, lookup, "conversations.info", "channel", sid, NULL);
+	slack_api_post(sa, conversation_retrieve_cb, lookup, "conversations.info", "channel", sid, NULL);
 }
 
 static gboolean mark_conversation_timer(gpointer data) {
@@ -147,50 +209,131 @@ void slack_mark_conversation(SlackAccount *sa, PurpleConversation *conv) {
 	sa->mark_timer = purple_timeout_add_seconds(5, mark_conversation_timer, sa);
 }
 
+struct get_history {
+	SlackObject *conv;
+	char *since;
+	gboolean thread;
+	gboolean force_threads;
+};
+
+void slack_get_history_free(struct get_history *h) {
+	g_object_unref(h->conv);
+	g_free(h->since);
+	g_free(h);
+}
+
 static gboolean get_history_cb(SlackAccount *sa, gpointer data, json_value *json, const char *error) {
-	SlackObject *obj = data;
+	struct get_history *h = data;
 	json_value *list = json_get_prop_type(json, "messages", array);
 
 	if (!list || error) {
 		purple_debug_error("slack", "Error loading channel history: %s\n", error ?: "missing");
-		g_object_unref(obj);
-		return FALSE;
+	} else {
+		gboolean display_threads = !h->thread && purple_account_get_bool(sa->account, "display_threads", TRUE);
+
+		// Annoying. Conversations are listed in reverse order,
+		// whereas threads are listed in correct order.
+		for (int i = h->thread ? 0 : list->u.array.length-1;
+				h->thread ? i < list->u.array.length : i >= 0;
+				h->thread ? i++ : i--) {
+
+			json_value *msg = list->u.array.values[i];
+			if (g_strcmp0(json_get_prop_strptr(msg, "type"), "message"))
+				continue;
+
+			const char *ts = json_get_prop_strptr(msg, "ts");
+			const char *thread_ts = json_get_prop_strptr(msg, "thread_ts");
+			if (thread_ts && !slack_ts_cmp(ts, thread_ts)) {
+				if (h->thread && !h->force_threads)
+					// When we are fetching threads, don't display
+					// the parent message, because it has already
+					// been displayed when fetching the non-thread
+					// messages.
+					continue;
+				if (display_threads) {
+					const char *latest_reply = json_get_prop_strptr(msg, "latest_reply");
+					if (!latest_reply || !h->since || slack_ts_cmp(latest_reply, h->since) > 0)
+						slack_get_history(sa, h->conv, h->since, SLACK_HISTORY_LIMIT_COUNT, thread_ts, FALSE);
+				}
+			}
+
+			if (!ts || !h->since || slack_ts_cmp(ts, h->since) > 0)
+				slack_handle_message(sa, h->conv, msg, PURPLE_MESSAGE_RECV | PURPLE_MESSAGE_DELAYED, h->force_threads);
+		}
+		/* TODO: pagination has_more? */
 	}
 
-	/* what order are these in? */
-	for (unsigned i = list->u.array.length; i; i --) {
-		json_value *msg = list->u.array.values[i-1];
-		if (g_strcmp0(json_get_prop_strptr(msg, "type"), "message"))
-			continue;
-
-		slack_handle_message(sa, obj, msg, PURPLE_MESSAGE_RECV | PURPLE_MESSAGE_DELAYED);
-	}
-	/* TODO: has_more? */
-
-	g_object_unref(obj);
+	slack_get_history_free(h);
 	return FALSE;
 }
 
-void slack_get_history(SlackAccount *sa, SlackObject *conv, const char *since, unsigned count) {
-	if (SLACK_IS_CHANNEL(conv)) {
-		SlackChannel *chan = (SlackChannel*)conv;
-		if (!chan->cid)
-			slack_chat_open(sa, chan);
-	}
+void slack_get_history(SlackAccount *sa, SlackObject *conv, const char *since, unsigned count, const char *thread_ts, gboolean force_threads) {
+	purple_debug_misc("slack", "get_history %s %u\n", since, count);
+
 	if (count == 0)
 		return;
+
+	if (since && !slack_ts_cmp(since, "0000000000.000000"))
+		/* even though it gives this as a last_read, it doesn't like it in since */
+		since = NULL;
+
+	if (SLACK_IS_CHANNEL(conv)) {
+		SlackChannel *chan = (SlackChannel*)conv;
+		if (!chan->cid) {
+			if (purple_account_get_bool(sa->account, "open_history", FALSE)) {
+				/* this will call back into get_history */
+				slack_chat_open(sa, chan);
+			}
+			return;
+		}
+	}
 	const char *id = slack_conversation_id(conv);
 	g_return_if_fail(id);
 
+	struct get_history *h = g_new(struct get_history, 1);
+	h->conv = g_object_ref(conv);
+	h->since = g_strdup(since);
+	h->thread = (thread_ts != NULL);
+	h->force_threads = force_threads;
+
+	if (!thread_ts && since && purple_account_get_bool(sa->account, "thread_history", FALSE)) {
+		/*
+		  To get thread replies we have to get around some serious deficiences
+		  in the public API: There no way to query replies by date. And we have
+		  to do that in order to get automatic history when you log in. The only
+		  way I have found is to query as many channel messages as possible,
+		  check what their "latest_reply" field is, and use those to decide what
+		  threads to query. Checking all messages this way is completely
+		  unrealistic, but fortunately, threads tend to be short-lived, so we
+		  can use one single API call to get the last 1000 messages (maximum
+		  that Slack allows), and check that without much risk of being rate
+		  limited. This means the mechanics for querying by time is (mostly)
+		  moved to the client side, and when limiting by time, we still fetch
+		  all the last 1000 messages, but we only display those that match the
+		  time range.
+
+		  Yes, this is horrible, and it will not work for any thread older than
+		  1000 main-channel messages ago. If anyone knows how to query threads
+		  in a more efficient way, I'm very interested in hearing it.
+		*/
+		since = NULL;
+		count = SLACK_HISTORY_LIMIT_COUNT;
+	}
+
 	char count_buf[6] = "";
-	snprintf(count_buf, 5, "%u", count);
-	slack_api_get(sa, get_history_cb, g_object_ref(conv), "conversations.history", "channel", id, "oldest", since ?: "0", "limit", count_buf, NULL);
+	snprintf(count_buf, 5, "%u", MIN(count, SLACK_HISTORY_LIMIT_COUNT));
+	if (thread_ts)
+		slack_api_post(sa, get_history_cb, h, "conversations.replies", "channel", id, "oldest", since ?: "0", "limit", count_buf, "ts", thread_ts, NULL);
+	else
+		slack_api_post(sa, get_history_cb, h, "conversations.history", "channel", id, "oldest", since ?: "0", "limit", count_buf, NULL);
 }
 
 void slack_get_history_unread(SlackAccount *sa, SlackObject *conv, json_value *json) {
 	slack_get_history(sa, conv,
 			json_get_prop_strptr(json, "last_read"),
-			json_get_prop_val(json, "unread_count", integer, 0));
+			json_get_prop_val(json, "unread_count", integer, -1),
+			NULL,
+			FALSE);
 }
 
 static gboolean get_conversation_unread_cb(SlackAccount *sa, gpointer data, json_value *json, const char *error) {
@@ -199,11 +342,10 @@ static gboolean get_conversation_unread_cb(SlackAccount *sa, gpointer data, json
 
 	if (!json || error) {
 		purple_debug_error("slack", "Error getting conversation unread info: %s\n", error ?: "missing");
-		g_object_unref(conv);
-		return FALSE;
 	}
-
-	slack_get_history_unread(sa, conv, json);
+	else {
+		slack_get_history_unread(sa, conv, json);
+	}
 	g_object_unref(conv);
 	return FALSE;
 }
@@ -211,5 +353,5 @@ static gboolean get_conversation_unread_cb(SlackAccount *sa, gpointer data, json
 void slack_get_conversation_unread(SlackAccount *sa, SlackObject *conv) {
 	const char *id = slack_conversation_id(conv);
 	g_return_if_fail(id);
-	slack_api_get(sa, get_conversation_unread_cb, g_object_ref(conv), "conversations.info", "channel", id, NULL);
+	slack_api_post(sa, get_conversation_unread_cb, g_object_ref(conv), "conversations.info", "channel", id, NULL);
 }

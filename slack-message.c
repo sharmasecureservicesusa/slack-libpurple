@@ -1,5 +1,6 @@
 #include <debug.h>
 #include <version.h>
+#include <sys/time.h>
 
 #include "slack-json.h"
 #include "slack-rtm.h"
@@ -8,6 +9,7 @@
 #include "slack-channel.h"
 #include "slack-conversation.h"
 #include "slack-message.h"
+#include "slack-thread.h"
 
 gchar *slack_html_to_message(SlackAccount *sa, const char *s, PurpleMessageFlags flags) {
 
@@ -162,6 +164,18 @@ void slack_message_to_html(GString *html, SlackAccount *sa, gchar *s, PurpleMess
 		}
 		s = r+1;
 	}
+
+	if (strstr(html->str, "slack.com/call") != NULL) {
+		gchar *find = g_strconcat(sa->host, "/call", NULL);
+		gchar *replace = g_strconcat( "app.slack.com/free-willy/", sa->team.id, NULL);
+		gchar *newHtml = purple_strreplace(html->str, find, replace);
+
+		g_string_assign(html, newHtml);
+
+		g_free(find);
+		g_free(replace);
+		g_free(newHtml);
+	}
 }
 
 /*
@@ -205,6 +219,10 @@ static void link_html(GString *html, char *url, char *text) {
  * documented at https://api.slack.com/docs/message-attachments
  */
 static void slack_attachment_to_html(GString *html, SlackAccount *sa, json_value *attachment) {
+	char *from_url = json_get_prop_strptr(attachment, "from_url");
+	if (from_url && !purple_account_get_bool(sa->account, "expand_urls", TRUE))
+		return;
+
 	char *service_name = json_get_prop_strptr(attachment, "service_name");
 	char *service_link = json_get_prop_strptr(attachment, "service_link");
 	char *author_name = json_get_prop_strptr(attachment, "author_name");
@@ -275,8 +293,13 @@ static void slack_attachment_to_html(GString *html, SlackAccount *sa, json_value
 	if (title) {
 		g_string_append(html, brtag->str);
 		g_string_append(html, "<b><i>");
-		link_html(html, title_link, title);
+		if (title_link) {
+			link_html(html, title_link, title);
+		} else {
+			slack_message_to_html(html, sa, title, NULL, attachment_prefix->str);
+		}
 		g_string_append(html, "</i></b>");
+
 	}
 
 	// main text
@@ -342,17 +365,32 @@ void slack_json_to_html(GString *html, SlackAccount *sa, json_value *message, Pu
 
 	if (!g_strcmp0(subtype, "me_message"))
 		g_string_append(html, "/me ");
-	else if (subtype && flags)
+	else if (flags && subtype && strcmp(subtype, "thread_broadcast") != 0)
 		*flags |= PURPLE_MESSAGE_SYSTEM;
 
-	json_value *thread = json_get_prop(message, "thread_ts");
-	if (thread) {
-		time_t tt = slack_parse_time(thread);
-		g_string_append(html, purple_time_format(localtime(&tt)));
-		g_string_append(html, "⤷  ");
+	const char *ts = json_get_prop_strptr(message, "ts");
+	const char *thread = json_get_prop_strptr(message, "thread_ts");
+	gboolean is_thread = thread && slack_ts_cmp(ts, thread) != 0;
+	if (is_thread || (thread && purple_account_get_bool(sa->account, "display_parent_indicator", TRUE))) {
+		if (is_thread)
+			g_string_append(html, purple_account_get_string(sa->account, "thread_indicator", "⤷ "));
+		else
+			g_string_append(html, purple_account_get_string(sa->account, "parent_indicator", "◈ "));
+
+		slack_append_formatted_thread_timestamp(sa, html, thread, FALSE);
+		g_string_append(html, ":  ");
+
+		// If this message is part of a thread, and isn't the parent
+		// message, color it differently to distinguish it from the
+		// channel messages.
+		if (is_thread)
+			g_string_append(html, "<font color=\"#606060\">");
 	}
 
 	slack_message_to_html(html, sa, json_get_prop_strptr(message, "text"), flags, NULL);
+
+	if (is_thread)
+		g_string_append(html, "</font>");
 
 	json_value *files = json_get_prop_type(message, "files", array);
 	if (files)
@@ -366,31 +404,93 @@ void slack_json_to_html(GString *html, SlackAccount *sa, json_value *message, Pu
 			slack_attachment_to_html(html, sa, attachments->u.array.values[i]);
 }
 
-void slack_handle_message(SlackAccount *sa, SlackObject *obj, json_value *json, PurpleMessageFlags flags) {
+void slack_write_message(SlackAccount *sa, SlackObject *obj, const char *html, PurpleMessageFlags flags) {
+	g_return_if_fail(obj);
+
+	SlackUser *user = sa->self;
+	flags |= PURPLE_MESSAGE_SEND;
+	time_t mt = time(NULL);
+
+	if (SLACK_IS_CHANNEL(obj)) {
+		SlackChannel *chan = (SlackChannel*)obj;
+		/* Channel */
+		g_return_if_fail(chan->cid);
+		serv_got_chat_in(sa->gc, chan->cid, user->object.name, flags, html, mt);
+	} else if (SLACK_IS_USER(obj)) {
+		SlackUser *im = (SlackUser*)obj;
+		serv_got_im(sa->gc, im->object.name, html, flags, mt);
+	}
+}
+
+static gboolean check_ignore_old_message(SlackAccount *sa, time_t age) {
+	int hours = purple_account_get_int(sa->account, "ignore_old_message_hours", 0);
+	if (!hours)
+		return FALSE;
+	time_t cutoff = time(NULL) - hours * 60 * 60;
+	if (age >= cutoff)
+		return FALSE;
+	purple_debug_info("slack", "Ignoring message older than %d hours (message=%lld, cutoff=%lld)\n",
+			hours, (unsigned long long)age, (unsigned long long)cutoff);
+	return TRUE;
+}
+
+void slack_handle_message(SlackAccount *sa, SlackObject *obj, json_value *json, PurpleMessageFlags flags, gboolean force_threads) {
 	if (!obj) {
 		purple_debug_warning("slack", "Message to unknown channel %s\n", json_get_prop_strptr(json, "channel"));
 		return;
 	}
-	const char *subtype     = json_get_prop_strptr(json, "subtype");
-	json_value *ts          = json_get_prop(json, "ts");
-	time_t mt = slack_parse_time(ts);
+
 	json_value *message     = json;
+	json_value *ts = json_get_prop(message, "ts");
+	const char *tss = json_get_strptr(ts);
+	const char *subtype = json_get_prop_strptr(message, "subtype");
+	const char *thread = json_get_prop_strptr(message, "thread_ts");
+
+	if (thread && slack_ts_cmp(tss, thread) && g_strcmp0(subtype, "thread_broadcast") && !force_threads &&
+		!purple_account_get_bool(sa->account, "display_threads", TRUE))
+		return;
+
+	if (!g_strcmp0(subtype, "message_replied")) {
+		message = json_get_prop_type(json, "message", object);
+		if (!message || !purple_account_get_bool(sa->account, "display_parent_indicator", TRUE))
+			return;
+		int reply_count = json_get_prop_val(message, "reply_count", integer, 0);
+		ts = json_get_prop(message, "ts");
+		tss = json_get_strptr(ts);
+		thread = json_get_prop_strptr(message, "thread_ts");
+		if (reply_count != 1 || !thread)
+			return;
+	}
+
 	GString *html = g_string_new(NULL);
 
+	time_t mt = slack_parse_time(ts);
 	if (!g_strcmp0(subtype, "message_changed")) {
+		if (check_ignore_old_message(sa, mt)) {
+			g_string_free(html, TRUE);
+			return;
+		}
 		message = json_get_prop(json, "message");
 		json_value *old_message = json_get_prop(json, "previous_message");
 		/* this may consist only of added attachments, no changed text */
 		gboolean changed = g_strcmp0(json_get_prop_strptr(message, "text"), json_get_prop_strptr(old_message, "text"));
-		g_string_append(html, "<font color=\"#717274\"><i>[edit]</i></font> ");
-		slack_json_to_html(html, sa, message, &flags);
-		if (old_message && changed) {
-			g_string_append(html, "<br>(Old message: ");
-			slack_json_to_html(html, sa, old_message, NULL);
-			g_string_append(html, ")");
+		// No change means that this is a link update, which we want to suppress.
+		if (changed || purple_account_get_bool(sa->account, "expand_urls", TRUE)) {
+			g_string_append(html, "<font color=\"#717274\"><i>[edit] ");
+			if (old_message && changed) {
+				g_string_append(html, "(Old message: ");
+				slack_json_to_html(html, sa, old_message, NULL);
+				g_string_append(html, ")<br>");
+			}
+			g_string_append(html, "</i></font>");
+			slack_json_to_html(html, sa, message, &flags);
 		}
 	}
 	else if (!g_strcmp0(subtype, "message_deleted")) {
+		if (check_ignore_old_message(sa, slack_parse_time(json_get_prop(message, "deleted_ts")))) {
+			g_string_free(html, TRUE);
+			return;
+		}
 		message = json_get_prop(json, "previous_message");
 		g_string_append(html, "(<font color=\"#717274\"><i>Deleted message</i></font>");
 		if (message) {
@@ -470,7 +570,6 @@ void slack_handle_message(SlackAccount *sa, SlackObject *obj, json_value *json, 
 	g_string_free(html, TRUE);
 
 	/* update most recent ts for later marking */
-	const char *tss = json_get_strptr(ts);
 	if (slack_ts_cmp(tss, obj->last_mesg) > 0) {
 		g_free(obj->last_mesg);
 		obj->last_mesg = g_strdup(tss);
@@ -479,7 +578,7 @@ void slack_handle_message(SlackAccount *sa, SlackObject *obj, json_value *json, 
 
 static void handle_message(SlackAccount *sa, gpointer data, SlackObject *obj) {
 	json_value *json = data;
-	slack_handle_message(sa, obj, json, PURPLE_MESSAGE_RECV);
+	slack_handle_message(sa, obj, json, PURPLE_MESSAGE_RECV, FALSE);
 	json_value_free(json);
 }
 
@@ -553,7 +652,10 @@ unsigned int slack_send_typing(PurpleConnection *gc, const char *who, PurpleTypi
 		return 0;
 
 	GString *channel = append_json_string(g_string_new(NULL), user->im);
-	slack_rtm_send(sa, NULL, NULL, "typing", "channel", channel->str, NULL);
+	/* if (user->object.thread_ts)
+		slack_rtm_send(sa, NULL, NULL, "typing", "channel", channel->str, "thread_ts", user->object.thread_ts, NULL);
+	else */
+		slack_rtm_send(sa, NULL, NULL, "typing", "channel", channel->str, NULL);
 	g_string_free(channel, TRUE);
 
 	return 3;

@@ -5,7 +5,9 @@
 #include "slack.h"
 #include "slack-object.h"
 #include "slack-channel.h"
-#include "slack-user.h"
+#include "slack-im.h"
+
+#include <errno.h>
 
 static inline const char *slack_conversation_id(SlackObject *chan) {
 	g_return_val_if_fail(chan, NULL);
@@ -30,6 +32,7 @@ static inline SlackObject *slack_conversation_lookup_sid(SlackAccount *sa, const
 
 /** @name Initialization */
 void slack_conversations_load(SlackAccount *sa);
+void slack_conversation_counts(SlackAccount *sa);
 
 /** @name API */
 SlackObject *slack_conversation_get_conversation(SlackAccount *sa, PurpleConversation *conv);
@@ -50,8 +53,10 @@ void slack_mark_conversation(SlackAccount *sa, PurpleConversation *conv);
  *
  * @param since oldest message to display (NULL for beginning of time)
  * @param count maximum number of messages to display
+ * @param thread_ts thread to fetch, or NULL for channel messages
+ * @param force_threads Whether threads should be displayed despite "display_threads" setting.
  */
-void slack_get_history(SlackAccount *sa, SlackObject *conv, const char *since, unsigned count);
+void slack_get_history(SlackAccount *sa, SlackObject *conv, const char *since, unsigned count, const char *thread_ts, gboolean force_threads);
 
 /**
  * Retrieve and display unread history for a conversation
@@ -64,5 +69,26 @@ void slack_get_history_unread(SlackAccount *sa, SlackObject *conv, json_value *j
  * Retrieve and display unread history for a conversation
  */
 void slack_get_conversation_unread(SlackAccount *sa, SlackObject *conv);
+
+/**
+ * An opaque element of get_history_queue
+ */
+struct get_history;
+/**
+ * Free an element of get_history_queue
+ */
+void slack_get_history_free(struct get_history *h);
+
+/**
+ * Generic send a message to a conversation from the user.
+ */
+static inline int slack_conversation_send(SlackAccount *sa, SlackObject *conv, const char *msg, PurpleMessageFlags flags, const char *thread) {
+	if (SLACK_IS_CHANNEL(conv))
+		return slack_channel_send(sa, (SlackChannel *)conv, msg, flags, thread);
+	else if (SLACK_IS_USER(conv))
+		return slack_im_send(sa, (SlackUser *)conv, msg, flags, thread);
+	else
+		return -EINVAL;
+}
 
 #endif // _PURPLE_SLACK_CONVERSATION_H

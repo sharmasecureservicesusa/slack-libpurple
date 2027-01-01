@@ -20,9 +20,10 @@ typedef struct _SlackAccount {
 	char *host;
 	char *api_url; /* e.g., "https://slack.com/api" */
 	char *token; /* url encoded */
+	char *d_cookie;
 
 	short login_step;
-	struct _SlackAPICall *api_calls; /* linked list */
+	GQueue api_calls; /* SlackAPICall */
 	PurpleWebsocket *rtm;
 	guint rtm_id;
 	GHashTable *rtm_call; /* unsigned rtm_id -> SlackRTMCall */
@@ -51,7 +52,7 @@ typedef struct _SlackAccount {
 	guint mark_timer;
 	SlackObject *mark_list;
 
-	GQueue *avatar_queue; /* Queue for avatar downloads */
+	GQueue avatar_queue; /* SlackUser * queue for avatar downloads */
 
 	gboolean away;
 } SlackAccount;

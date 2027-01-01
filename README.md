@@ -1,4 +1,4 @@
-# slack-libpurple [![Build Status](https://travis-ci.org/dylex/slack-libpurple.svg?branch=master)](https://travis-ci.org/dylex/slack-libpurple)
+# slack-libpurple
 
 A Slack protocol plugin for libpurple IM clients.
 
@@ -21,6 +21,9 @@ password and have it saved.
 
 For use with [Bitlbee](https://bitlbee.org) set `username` to `user@example.com%<workspace>.slack.com`.
 
+Some slacks (for some reason) don't allow you to lookup user ids.
+If you get errors about "unknown\_method" with `auth.findUser`, you can instead set your username to your actual user id, which usually looks like "UXXXXXXXX" and you can find at the end of the URL for your slack profile.
+
 ### Legacy Authentication
 
 Earlier versions of this plugin used Slack's legacy tokens for authentication.
@@ -33,6 +36,17 @@ username/password authentication from above.
 
 If you're using a front-end (like Adium or Spectrum2) that does not let you set the API token, you can enter your token as the account password instead.
 
+### Browser Authentication
+
+Unfortunately on some slacks it's necessary to extract tokens from the browser.
+
+1. While logged into slack, use your browser's devtools to lookup the `localConfig_v2` *local storage* value for https://app.slack.com.
+  * Find the `token` key, which starts `xoxc-`, and copy this whole string.
+  * This may be under the `teams` list, in which case you need to find the team corresponding to your workspace.  You can use this JS in the browser console: `Object.values(JSON.parse(localStorage["localConfig_v2"]).teams).find(a => a.domain == 'myslackdomain').token` (replacing `myslackdomain` with the part before `.slack.com` in the URL).
+2. Get the value of the `d` *cookie* for https://app.slack.com, which starts with `xoxd-`.
+3. Paste these two concatenated strings space separated into the password field of the libpurple account.
+  * This should look like `xoxc-12345 xoxd-67890` (much longer)
+
 ## Usage
 Here's how slack concepts are mapped to purple:
 
@@ -40,13 +54,32 @@ Here's how slack concepts are mapped to purple:
    * Which conversations are open in purple is up to you, and has no effect on slack;
    * For bitlbee IRC connections, Slack channels are "chat channels" that can be added to your configuration with "`chat add <account id> #<channel>`"
 
+### Configuration options
+- `api_token`: API token for legacy authentication
+- `open_chat` [FALSE]: Open chat on channel message; open a chat window whenever there is activity in a channel
+- `display_threads` [TRUE]: Display thread replies; display messages in a thread when they're posted
+- `display_parent_indicator` [TRUE]: Re-display parent with indicator when thread is opened; the original messages will be displayed again when a thread is first created, follewd by  the threaded message
+- `thread_indicator` [`⤷ `]: Prepend thread replies with this string
+- `parent_indicator` [`◈ `]: Prepend parent messages with this string
+- `thread_timestamp` [`%X`]: Thread timestamp format for the current day (time only), when the message is displayed the same day as it was posted
+- `thread_datestamp` [`%x %X`]: Thread timestamp format for previous days (date and time), when the message is displayed on a different day than it was posted
+- `connect_history` [FALSE]: Retrieve unread IM (and channel, if `open_history`) history on connect; opening any IMs that have new messages since they were last read, and also opening any channels with new activity if `open_history` is set
+- `open_history` [FALSE]: Retrieve unread history on conversation open (and connect, if `connect_history`), displaying any messages since they were last read when you open a conversation
+- `thread_history` [FALSE]: Retrieve unread thread history too (slow!); requires downloading the previous 1000 messages to check if any of them have new thread messages (we have yet to find a better way to check this through the slack API)
+- `enable_avatar_download` [FALSE]: Download user avatars on connect
+- `channel_members` [TRUE]: Show members in channels (disabling may break channel features)
+- `attachment_prefix` [`▎ `]: Prepend attachment lines with this string
+- `lazy_load` [FALSE]: Lazy loading: only request objects on demand (EXPERIMENTAL!); normally all users and conversations are loaded on connect, but with this option set, they are only loaded when they are seen. This requires an undocumented API call that shows only "active" conversations, like the slack web interface
+- `ratelimit_delay` [15]: Seconds to delay when ratelimited; the slack API limits how many requests you can make how quickly. Normally it tells you how long you need to wait before making another call, but due to a parsing limitation in libpurple that we have not bothered to work around, we don't get this value, so have a hard-coded delay. Should only need to be changed in extreme circumstances, though it can also lead to longer delays than necessary.
+
 ### Available Commands
-- `/edit <new message>` will edit the last message you sent in a channel/chat to whatever you write. 
-- `/delete` will delete the last message you sent in a channel/chat.
+- `/history [count]`: fetch `count` (or unread, if not specified) previous messages
+- `/edit [new message]`: edit your last message to be `new message`
+- `/delete`: remove your last message
+- `/thread|th [thread-timestamp] [message]`: post `message` in a thread, where `thread-timestamp` matches the configured display format (either `thread_timestamp` or `thread_datestamp`)
+- `/getthread|gth [thread-timestamp]`: fetch messages in a thread, where `thread-timestamp` matches the configured display format (either `thread_timestamp` or `thread_datestamp`)
 
 ## Known issues
 - Handling of messages while not connected or not open is not great.
-- The `history` branch has some optional features for fetching history (thanks to @kacf) and dealing with large slacks (`lazy_load` option).
-- Threads are only partially supported (see #118).
 - 2FA and other authentication methods are not supported (#115).
 - The author (@dylex) has only sporadic attention available and is often slow in responding, so community support and contributions are welcome and encouraged (much thanks to @EionRobb, @klali, @zoltan-dulac, @kacf, and others)!

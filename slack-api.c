@@ -1,4 +1,5 @@
 #include <debug.h>
+#include <zlib.h>
 
 #include "slack-api.h"
 #include "slack-json.h"
@@ -19,36 +20,73 @@ struct _SlackAPICall {
 	char *url;
 	char *request;
 	PurpleUtilFetchUrlData *fetch;
+	guint timeout;
 	SlackAPICallback *callback;
 	gpointer data;
-
-	SlackAPICall **prev, *next;
 };
 
-static void api_error(SlackAPICall *call, const char *error) {
-	if ((*call->prev = call->next))
-		call->next->prev = call->prev;
-	if (call->callback)
-		call->callback(call->sa, call->data, NULL, error);
+static void api_free(SlackAPICall *call) {
 	g_free(call->request);
 	g_free(call->url);
 	g_free(call);
+}
+
+static void api_error(SlackAPICall *call, const char *error) {
+	if (call->fetch)
+		purple_util_fetch_url_cancel(call->fetch);
+	if (call->timeout)
+		purple_timeout_remove(call->timeout);
+	if (call->callback)
+		call->callback(call->sa, call->data, NULL, error);
+	api_free(call);
 };
 
-static gboolean api_retry(gpointer data);
+static gboolean api_retry(SlackAPICall *call);
+static void api_run(SlackAccount *sa);
+gchar *api_gunzip(const guchar *gzip_data, gsize *len_ptr);
 
-static void api_cb(G_GNUC_UNUSED PurpleUtilFetchUrlData *fetch, gpointer data, const gchar *buf, gsize len, const gchar *error) {
-	SlackAPICall *call = data;
+static void api_cb(PurpleUtilFetchUrlData *fetch, gpointer data, const gchar *buf_h, gsize len_h, const gchar *error) {
+	gboolean free_buf = FALSE;
+	SlackAccount *sa = data;
+	SlackAPICall *call = g_queue_pop_head(&sa->api_calls);
+	g_return_if_fail(call && (call->fetch == fetch || (call->fetch == NULL && error)));
+	call->fetch = NULL;
+
+	gsize len = len_h;
+	const gchar *buf = g_strstr_len(buf_h, len_h, "\r\n\r\n");
+	if (buf) {
+		buf += 4; // skip the headers
+		len = len_h - (buf - buf_h);
+	} else {
+		buf = buf_h;
+		len = len_h;
+	}
+
+	if (g_strstr_len(buf_h, len_h - len, "Content-Encoding: gzip") != NULL ||
+			g_strstr_len(buf_h, len_h - len, "content-encoding: gzip") != NULL) {
+		gchar *gunzip = api_gunzip((const guchar *)buf, &len);
+		if (!gunzip) {
+			api_error(call, "Failed to gunzip response");
+			api_run(sa);
+			return;
+		}
+		free_buf = TRUE;
+		buf = gunzip;
+	}
 
 	purple_debug_misc("slack", "api response: %s\n", error ?: buf);
 	if (error) {
+		if (free_buf) g_free((gchar *)buf);
 		api_error(call, error);
+		api_run(sa);
 		return;
 	}
 
 	json_value *json = json_parse(buf, len);
+	if (free_buf) g_free((gchar *)buf);
 	if (!json) {
 		api_error(call, "Invalid JSON response");
+		api_run(sa);
 		return;
 	}
 
@@ -57,47 +95,44 @@ static void api_cb(G_GNUC_UNUSED PurpleUtilFetchUrlData *fetch, gpointer data, c
 		if (!g_strcmp0(err, "ratelimited")) {
 			/* #27: correct thing to do on 429 status is parse the "Retry-After" header and wait that many seconds,
 			 * but getting access to the headers here requires more work, so we just heuristically make up a number... */
-			purple_timeout_add_seconds(purple_account_get_int(call->sa->account, "ratelimit_delay", 15), api_retry, call);
+			g_queue_push_head(&sa->api_calls, call);
+			call->timeout = purple_timeout_add_seconds(purple_account_get_int(sa->account, "ratelimit_delay", 15), (GSourceFunc)api_retry, call);
 			json_value_free(json);
 			return;
 		}
 		api_error(call, err ?: "Unknown error");
 		json_value_free(json);
+		api_run(sa);
 		return;
 	}
 
-	if ((*call->prev = call->next))
-		call->next->prev = call->prev;
 	if (call->callback)
 		if (call->callback(call->sa, call->data, json, NULL))
 			json = NULL;
-
 	if (json)
 		json_value_free(json);
-	g_free(call->request);
-	g_free(call->url);
-	g_free(call);
+	api_free(call);
+	api_run(sa);
 }
 
-static gboolean api_retry(gpointer data) {
-	SlackAPICall *call = data;
-	call->fetch = purple_util_fetch_url_request_len_with_account(call->sa->account,
-			call->url, FALSE, NULL, TRUE, call->request, FALSE, 4096*1024,
-			api_cb, call);
+static gboolean api_retry(SlackAPICall *call) {
+	g_return_val_if_fail(call == g_queue_peek_head(&call->sa->api_calls), FALSE);
+	call->timeout = 0;
+	purple_debug_misc("slack", "api call: %s\n%s\n", call->url, call->request ?: "");
+	PurpleUtilFetchUrlData *fetch =
+		purple_util_fetch_url_request_len_with_account(call->sa->account,
+			call->url, TRUE, NULL, TRUE, call->request, TRUE, 4096*1024,
+			api_cb, call->sa);
+	if (fetch)
+		call->fetch = fetch;
 	return FALSE;
 }
 
-static GString *slack_api_encode_url(SlackAccount *sa, const char *pfx, const char *endpoint, va_list qargs) {
-	GString *url = g_string_new(NULL);
-	g_string_printf(url, "%s/%s%s?token=%s", sa->api_url, pfx, endpoint, sa->token);
-
-	const char *param;
-	while ((param = va_arg(qargs, const char*))) {
-		const char *val = va_arg(qargs, const char*);
-		g_string_append_printf(url, "&%s=%s", param, purple_url_encode(val));
-	}
-
-	return url;
+static void api_run(SlackAccount *sa) {
+	SlackAPICall *call = g_queue_peek_head(&sa->api_calls);
+	if (!call || call->fetch || call->timeout)
+		return;
+	api_retry(call);
 }
 
 static char *slack_api_encode_post_request(SlackAccount *sa, const char *url, va_list qargs) {
@@ -107,29 +142,42 @@ static char *slack_api_encode_post_request(SlackAccount *sa, const char *url, va
 
 	GString *postdata;
 	const char *param;
-	gboolean sep = FALSE;
 
-	postdata = g_string_new("{");
+	// Just a long random number.
+	guint64 delim = ((guint64)g_random_int() << 32) | (guint64)g_random_int();
+
+	postdata = g_string_new("");
+	g_string_printf(postdata, "-----------------------------%" G_GUINT64_FORMAT "\r\n", delim);
 	while ((param = va_arg(qargs, const char*))) {
 		const char *val = va_arg(qargs, const char*);
-		if (sep)
-			g_string_append_c(postdata, ',');
-		append_json_string(postdata, param);
-		g_string_append_c(postdata, ':');
-		append_json_string(postdata, val);
-		sep = TRUE;
+		g_string_append_printf(postdata, "\
+Content-Disposition: form-data; name=\"%s\"\r\n\
+\r\n\
+%s\r\n\
+-----------------------------%" G_GUINT64_FORMAT "\r\n",
+			param, val, delim);
 	}
-	g_string_append_c(postdata, '}');
+
+	g_string_append_printf(postdata,
+"Content-Disposition: form-data; name=\"token\"\r\n\
+\r\n\
+%s\r\n\
+-----------------------------%" G_GUINT64_FORMAT "\r\n",
+		sa->token, delim);
 
 	request = g_string_new(NULL);
 	g_string_append_printf(request, "\
 POST /%s HTTP/1.0\r\n\
 Host: %s\r\n\
-Authorization: Bearer %s\r\n\
-Content-Type: application/json;charset=utf-8\r\n\
-Content-Length: %" G_GSIZE_FORMAT "\r\n\
-\r\n",
-		path, host, sa->token, postdata->len);
+Content-Type: multipart/form-data; boundary=---------------------------%" G_GUINT64_FORMAT "\r\n\
+Content-Length: %" G_GSIZE_FORMAT "\r\n",
+		path, host, delim, postdata->len);
+
+	if (sa->d_cookie) {
+		g_string_append_printf(request, "Cookie: d=%s\r\n", sa->d_cookie);
+	}
+	g_string_append(request, "Accept-Encoding: gzip\r\n");
+	g_string_append(request, "\r\n");
 	g_string_append(request, postdata->str);
 
 	g_free(host);
@@ -146,25 +194,11 @@ static void slack_api_call_url(SlackAccount *sa, SlackAPICallback callback, gpoi
 	call->url = g_strdup(url);
 	call->request = g_strdup(request);
 	call->data = user_data;
-	if ((call->next = sa->api_calls))
-		call->next->prev = &call->next;
-	call->prev = &sa->api_calls;
-	sa->api_calls = call;
 
-	purple_debug_misc("slack", "api call: %s\n%s\n", url, request ?: "");
-	api_retry(call);
-}
-
-void slack_api_get(SlackAccount *sa, SlackAPICallback callback, gpointer user_data, const char *endpoint, ...)
-{
-	va_list qargs;
-	va_start(qargs, endpoint);
-	GString *url = slack_api_encode_url(sa, "", endpoint, qargs);
-	va_end(qargs);
-
-	slack_api_call_url(sa, callback, user_data, url->str, NULL);
-
-	g_string_free(url, TRUE);
+	gboolean empty = g_queue_is_empty(&sa->api_calls);
+	g_queue_push_tail(&sa->api_calls, call);
+	if (empty)
+		api_retry(call);
 }
 
 void slack_api_post(SlackAccount *sa, SlackAPICallback callback, gpointer user_data, const gchar *endpoint, ...)
@@ -184,8 +218,85 @@ void slack_api_post(SlackAccount *sa, SlackAPICallback callback, gpointer user_d
 }
 
 void slack_api_disconnect(SlackAccount *sa) {
-	while (sa->api_calls) {
-		purple_util_fetch_url_cancel(sa->api_calls->fetch);
-		api_error(sa->api_calls, "disconnected");
+	SlackAPICall *call;
+	while ((call = g_queue_pop_head(&sa->api_calls)))
+		api_error(call, "disconnected");
+}
+
+
+#include <zlib.h>
+
+gchar *
+api_gunzip(const guchar *gzip_data, gsize *len_ptr)
+{
+	gsize gzip_data_len	= *len_ptr;
+	z_stream zstr;
+	int gzip_err = 0;
+	gchar *data_buffer;
+	gulong gzip_len = G_MAXUINT16;
+	GString *output_string = NULL;
+
+	data_buffer = g_new0(gchar, gzip_len);
+
+	zstr.next_in = NULL;
+	zstr.avail_in = 0;
+	zstr.zalloc = Z_NULL;
+	zstr.zfree = Z_NULL;
+	zstr.opaque = 0;
+	gzip_err = inflateInit2(&zstr, MAX_WBITS+32);
+	if (gzip_err != Z_OK)
+	{
+		g_free(data_buffer);
+		purple_debug_error("slack", "no built-in gzip support in zlib\n");
+		return NULL;
 	}
+
+	zstr.next_in = (Bytef *)gzip_data;
+	zstr.avail_in = gzip_data_len;
+
+	zstr.next_out = (Bytef *)data_buffer;
+	zstr.avail_out = gzip_len;
+
+	gzip_err = inflate(&zstr, Z_SYNC_FLUSH);
+
+	if (gzip_err == Z_DATA_ERROR)
+	{
+		inflateEnd(&zstr);
+		gzip_err = inflateInit2(&zstr, -MAX_WBITS);
+		if (gzip_err != Z_OK)
+		{
+			g_free(data_buffer);
+			purple_debug_error("slack", "Cannot decode gzip header\n");
+			return NULL;
+		}
+		zstr.next_in = (Bytef *)gzip_data;
+		zstr.avail_in = gzip_data_len;
+		zstr.next_out = (Bytef *)data_buffer;
+		zstr.avail_out = gzip_len;
+		gzip_err = inflate(&zstr, Z_SYNC_FLUSH);
+	}
+	output_string = g_string_new("");
+	while (gzip_err == Z_OK)
+	{
+		//append data to buffer
+		output_string = g_string_append_len(output_string, data_buffer, gzip_len - zstr.avail_out);
+		//reset buffer pointer
+		zstr.next_out = (Bytef *)data_buffer;
+		zstr.avail_out = gzip_len;
+		gzip_err = inflate(&zstr, Z_SYNC_FLUSH);
+	}
+	if (gzip_err == Z_STREAM_END)
+	{
+		output_string = g_string_append_len(output_string, data_buffer, gzip_len - zstr.avail_out);
+	} else {
+		purple_debug_error("slack", "gzip inflate error\n");
+	}
+	inflateEnd(&zstr);
+
+	g_free(data_buffer);
+
+	if (len_ptr)
+		*len_ptr = output_string->len;
+
+	return g_string_free(output_string, FALSE);
 }

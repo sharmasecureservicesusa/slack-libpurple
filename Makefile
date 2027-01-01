@@ -5,6 +5,7 @@ C_SRCS = slack.c \
 	 slack-conversation.c \
 	 slack-channel.c \
 	 slack-im.c \
+	 slack-thread.c \
 	 slack-user.c \
 	 slack-rtm.c \
 	 slack-blist.c \
@@ -31,15 +32,16 @@ ifndef PROGFILES32
 PROGFILES32=$(PROGRAMFILES)
 endif
 
-CC = $(WIN32_DEV_TOP)/mingw-4.7.2/bin/gcc
+CC = $(WIN32_CC)
 
 DATA_ROOT_DIR_PURPLE:="$(PROGFILES32)/Pidgin"
-PLUGIN_DIR_PURPLE:="$(DATA_ROOT_DIR_PURPLE)/plugins"
+PLUGIN_DIR_PURPLE:="$(PROGFILES32)/Pidgin/plugins"
 CFLAGS = \
     -g \
     -O2 \
     -Wall \
     -D_DEFAULT_SOURCE=1 \
+    -D_XOPEN_SOURCE=1 \
     -std=c99 \
 	-I$(PIDGIN_TREE_TOP)/libpurple \
 	-I$(WIN32_DEV_TOP)/glib-2.28.8/include -I$(WIN32_DEV_TOP)/glib-2.28.8/include/glib-2.0 -I$(WIN32_DEV_TOP)/glib-2.28.8/lib/glib-2.0/include
@@ -49,7 +51,6 @@ else
 
 LIBNAME=libslack.so
 
-CC=gcc
 PLUGIN_DIR_PURPLE:=$(DESTDIR)$(shell pkg-config --variable=plugindir $(PURPLE_MOD))
 DATA_ROOT_DIR_PURPLE:=$(DESTDIR)$(shell pkg-config --variable=datarootdir $(PURPLE_MOD))
 PKGS=$(PURPLE_MOD) glib-2.0 gobject-2.0
@@ -60,9 +61,9 @@ CFLAGS = \
     -Wall \
     -Wno-error=strict-aliasing \
     -Wno-deprecated-declarations \
-    -Wno-error=format-truncation \
     -fPIC \
     -D_DEFAULT_SOURCE=1 \
+    -D_XOPEN_SOURCE=1 \
     -std=c99 \
     $(shell pkg-config --cflags $(PKGS)) \
     $(LOCAL_CFLAGS)
@@ -87,12 +88,18 @@ json.%: json-parser/json.%
 $(LIBNAME): $(C_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-.PHONY: install install-user
+.PHONY: install install-user install-win32
 install: $(LIBNAME)
 	install -d $(PLUGIN_DIR_PURPLE)
 	install $(LIBNAME) $(PLUGIN_DIR_PURPLE)
 	for z in 16 22 48 ; do \
 		install -d $(DATA_ROOT_DIR_PURPLE)/pixmaps/pidgin/protocols/$$z ; \
+		install -m 0644 img/slack$$z.png $(DATA_ROOT_DIR_PURPLE)/pixmaps/pidgin/protocols/$$z/slack.png ; \
+	done
+
+install-win32: $(LIBNAME)
+	install $(LIBNAME) $(PLUGIN_DIR_PURPLE)
+	for z in 16 22 48 ; do \
 		install -m 0644 img/slack$$z.png $(DATA_ROOT_DIR_PURPLE)/pixmaps/pidgin/protocols/$$z/slack.png ; \
 	done
 

@@ -130,7 +130,7 @@ static void slack_conversation_created(PurpleConversation *conv, void *data) {
 	SlackAccount *sa = get_slack_account(conv->account);
 	if (!sa)
 		return;
-	if (!purple_account_get_bool(sa->account, "get_history", FALSE))
+	if (!purple_account_get_bool(sa->account, "open_history", FALSE))
 		return;
 
 	SlackUser *user = g_hash_table_lookup(sa->user_names, purple_conversation_get_name(conv));
@@ -157,12 +157,14 @@ static guint slack_conversation_send_typing(PurpleConversation *conv, PurpleTypi
 		return 0;
 
 	SlackObject *obj = slack_conversation_get_conversation(sa, conv);
-	
 	if (!obj)
 		return 0;
-	
+
 	GString *channel = append_json_string(g_string_new(NULL), slack_conversation_id(obj));
-	slack_rtm_send(sa, NULL, NULL, "typing", "channel", channel->str, NULL);
+	/* if ((SLACK_CHANNEL(obj)->object.thread_ts)
+		slack_rtm_send(sa, NULL, NULL, "typing", "channel", channel->str, "thread_ts", chan->object.thread_ts, NULL);
+	else */
+		slack_rtm_send(sa, NULL, NULL, "typing", "channel", channel->str, NULL);
 	g_string_free(channel, TRUE);
 	
 	return 3;
@@ -242,8 +244,7 @@ static void slack_login(PurpleAccount *account) {
 
 	/* check if we have a token and set it as the password if we do */
 	if (token && *token) {
-		sa->token = g_strdup(token);
-		purple_account_set_password(sa->account, sa->token);
+		purple_account_set_password(sa->account, token);
 	}
 
 	if(!legacy_token) {
@@ -257,6 +258,8 @@ static void slack_login(PurpleAccount *account) {
 		}
 	}
 
+	g_queue_init(&sa->api_calls);
+
 	sa->rtm_call = g_hash_table_new_full(g_direct_hash,        g_direct_equal,        NULL, (GDestroyNotify)slack_rtm_cancel);
 
 	sa->users    = g_hash_table_new_full(slack_object_id_hash, slack_object_id_equal, NULL, g_object_unref);
@@ -267,7 +270,7 @@ static void slack_login(PurpleAccount *account) {
 	sa->channel_names = g_hash_table_new_full(g_str_hash,      g_str_equal,           NULL, NULL);
 	sa->channel_cids = g_hash_table_new_full(g_direct_hash,    g_direct_equal,        NULL, NULL);
 
-	sa->avatar_queue = g_queue_new();
+	g_queue_init(&sa->avatar_queue);
 
 	sa->buddies = g_hash_table_new_full(/* slack_object_id_hash, slack_object_id_equal, */ g_str_hash, g_str_equal, NULL, NULL);
 
@@ -279,14 +282,35 @@ static void slack_login(PurpleAccount *account) {
 	/* check if a token has been stored in the password field. */
 	const char *password = purple_account_get_password(sa->account);
 	if(g_regex_match_simple("^xox.-.+", password, 0, 0)) {
-		/* the password is a token, so copy it to the token field */
-		sa->token = g_strdup(password);
+		/* The password is a token. There might be one or two tokens
+		   depending on whether we are using the cookie token or not. */
+		gchar **tokens = g_regex_split_simple(" +", password, 0, 0);
+		gboolean normal_token = FALSE;
+		gboolean cookie_token = FALSE;
+		for (int c = 0; tokens[c] != NULL; c++) {
+			/* copy to the respective token field */
+			if (!cookie_token && strncmp("xoxd-", tokens[c], 5) == 0) {
+				sa->d_cookie = g_strdup(tokens[c]);
+				cookie_token = TRUE;
+			} else if (!normal_token) {
+				sa->token = g_strdup(tokens[c]);
+				normal_token = TRUE;
+			} else {
+				purple_connection_error_reason(
+					purple_account_get_connection(sa->account),
+					PURPLE_CONNECTION_ERROR_AUTHENTICATION_FAILED,
+					"Wrong number of auth tokens.");
+				return;
+			}
+		}
+		g_strfreev(tokens);
 
 		/* set the api url to the property host */
 		sa->api_url = g_strdup_printf("https://%s/api", sa->host);
 
 		/* finally skip the mobile login as we already have a token */
 		sa->login_step = 3;
+
 	} else {
 		if(!password || !*password) {
 			purple_connection_error_reason(
@@ -310,8 +334,9 @@ static void slack_login(PurpleAccount *account) {
 }
 
 void slack_login_step(SlackAccount *sa) {
+	gboolean lazy = FALSE;
 #define MSG(msg) \
-	purple_connection_update_progress(sa->gc, msg, ++sa->login_step, 9)
+	purple_connection_update_progress(sa->gc, msg, ++sa->login_step, 10)
 	switch (sa->login_step) {
 		case 0:
 			MSG("Looking up team");
@@ -335,14 +360,23 @@ void slack_login_step(SlackAccount *sa) {
 			MSG("RTM Connected");
 			break;
 		case 6: /* rtm_msg("hello") */
+			lazy = purple_account_get_bool(sa->account, "lazy_load", FALSE);
 			MSG("Loading Users");
-			slack_users_load(sa);
-			break;
+			if (!lazy) {
+				slack_users_load(sa);
+				break;
+			}
 		case 7:
 			MSG("Loading conversations");
-			slack_conversations_load(sa);
-			break;
+			if (!lazy) {
+				slack_conversations_load(sa);
+				break;
+			}
 		case 8:
+			MSG("Loading active conversations");
+			slack_conversation_counts(sa);
+			break;
+		case 9:
 			slack_presence_sub(sa);
 			purple_connection_set_state(sa->gc, PURPLE_CONNECTED);
 	}
@@ -384,8 +418,11 @@ static void slack_close(PurpleConnection *gc) {
 	g_hash_table_destroy(sa->user_names);
 	g_hash_table_destroy(sa->users);
 
-	g_queue_foreach(sa->avatar_queue, (GFunc)g_object_unref, NULL);
-	g_queue_free(sa->avatar_queue);
+#if GLIB_CHECK_VERSION(2,60,0)
+	g_queue_clear_full(&sa->avatar_queue, g_object_unref);
+#else
+	g_queue_foreach(&sa->avatar_queue, (GFunc)g_object_unref, NULL);
+#endif
 
 	g_free(sa->team.id);
 	g_free(sa->team.name);
@@ -393,6 +430,7 @@ static void slack_close(PurpleConnection *gc) {
 	g_object_unref(sa->self);
 
 	g_free(sa->api_url);
+	g_free(sa->d_cookie);
 	g_free(sa->token);
 	g_free(sa->email);
 	g_free(sa->host);
@@ -503,10 +541,10 @@ static PurplePluginInfo info = {
 	PURPLE_PRIORITY_DEFAULT,
 	SLACK_PLUGIN_ID,
 	"Slack",
-	"0.1",
+	"0.2",
 	"Slack protocol plugin",
 	"Slack protocol support for libpurple.",
-	"Dylan Simon <dylan@dylex.net>, Valeriy Golenkov <valery.golenkov@gmail.com>",
+	"Dylan Simon <dylan@dylex.net>",
 	"http://github.com/dylex/slack-libpurple",
 	slack_load,
 	slack_unload,
@@ -523,7 +561,6 @@ static PurplePluginInfo info = {
 
 static void init_plugin(G_GNUC_UNUSED PurplePlugin *plugin)
 {
-
 	prpl_info.user_splits = g_list_append(prpl_info.user_splits,
 		purple_account_user_split_new("Host", "slack.com", '%'));
 
@@ -534,7 +571,34 @@ static void init_plugin(G_GNUC_UNUSED PurplePlugin *plugin)
 		purple_account_option_bool_new("Open chat on channel message", "open_chat", FALSE));
 
 	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
-		purple_account_option_bool_new("Retrieve unread history on open", "get_history", FALSE));
+		purple_account_option_bool_new("Display thread replies", "display_threads", TRUE));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_bool_new("Re-display parent with indicator when thread is opened", "display_parent_indicator", TRUE));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_string_new("Prepend thread replies with this string", "thread_indicator", "⤷ "));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_string_new("Prepend parent messages with this string", "parent_indicator", "◈ "));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_string_new("Thread timestamp format for the current day (time only)", "thread_timestamp", "%X"));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_string_new("Thread timestamp format for previous days (date and time)", "thread_datestamp", "%x %X"));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_bool_new("Retrieve unread IM (*and channel) history on connect", "connect_history", FALSE));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_bool_new("Retrieve unread history on conversation open (*and connect)", "open_history", FALSE));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_bool_new("Retrieve unread thread history too (slow!)", "thread_history", FALSE));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_int_new("Hide edits/deletes of messages older than 'n' hours)", "ignore_old_message_hours", 0));
 
 	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
 		purple_account_option_bool_new("Download user avatars", "enable_avatar_download", FALSE));
@@ -544,6 +608,12 @@ static void init_plugin(G_GNUC_UNUSED PurplePlugin *plugin)
 
 	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
 		purple_account_option_string_new("Prepend attachment lines with this string", "attachment_prefix", "▎ "));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_bool_new("Expand URLs", "expand_urls", TRUE));
+
+	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
+		purple_account_option_bool_new("Lazy loading: only request objects on demand (EXPERIMENTAL!)", "lazy_load", FALSE));
 
 	prpl_info.protocol_options = g_list_append(prpl_info.protocol_options,
 		purple_account_option_int_new("Seconds to delay when ratelimited", "ratelimit_delay", 15));

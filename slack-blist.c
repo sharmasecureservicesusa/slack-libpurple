@@ -39,6 +39,11 @@ void slack_buddy_free(PurpleBuddy *b) {
 		? PURPLE_CHAT(n)->account \
 		: NULL)
 
+static const char *get_chat_name(PurpleChat *chat)
+{
+	return g_hash_table_lookup(purple_chat_get_components(chat), "name");
+}
+
 SlackObject *slack_blist_node_get_obj(PurpleBlistNode *buddy, SlackAccount **sap) {
 	*sap = get_slack_account(PURPLE_BLIST_ACCOUNT(buddy));
 	if (!*sap)
@@ -46,7 +51,7 @@ SlackObject *slack_blist_node_get_obj(PurpleBlistNode *buddy, SlackAccount **sap
 	if (PURPLE_BLIST_NODE_IS_BUDDY(buddy))
 		return g_hash_table_lookup((*sap)->user_names, purple_buddy_get_name(PURPLE_BUDDY(buddy)));
 	else if (PURPLE_BLIST_NODE_IS_CHAT(buddy))
-		return g_hash_table_lookup((*sap)->channel_names, purple_chat_get_name(PURPLE_CHAT(buddy)));
+		return g_hash_table_lookup((*sap)->channel_names, get_chat_name(PURPLE_CHAT(buddy)));
 	return NULL;
 }
 
@@ -101,14 +106,14 @@ static void get_history_cb(PurpleBlistNode *buddy, PurpleRequestFields *fields) 
 
 	int count = purple_request_fields_get_integer(fields, "count");
 	if (count > 0)
-		slack_get_history(sa, obj, NULL, count);
+		slack_get_history(sa, obj, NULL, count, NULL, FALSE);
 	else
 		slack_get_conversation_unread(sa, obj);
 }
 
 static void get_history_prompt(PurpleBlistNode *buddy) {
 	SlackAccount *sa = get_slack_account(PURPLE_BLIST_ACCOUNT(buddy));
-	const char *name = PURPLE_BLIST_NODE_NAME(buddy);
+	const char *name = PURPLE_BLIST_NODE_IS_BUDDY(buddy) ? PURPLE_BLIST_NODE_NAME(buddy) : get_chat_name(PURPLE_CHAT(buddy));
 	g_return_if_fail(sa && name);
 
 	PurpleRequestFields *fields = purple_request_fields_new();
@@ -140,7 +145,7 @@ struct roomlist_expand {
 };
 
 #define ROOMLIST_CALL(sa, expand, ARGS...) \
-	slack_api_get(sa, roomlist_cb, expand, "conversations.list", "exclude_archived", expand->parent ? "false" : "true", "type", "public_channel,private_channel,mpim,im", SLACK_PAGINATE_LIMIT, ##ARGS, NULL)
+	slack_api_post(sa, roomlist_cb, expand, "conversations.list", "exclude_archived", expand->parent ? "false" : "true", "type", "public_channel,private_channel,mpim,im", SLACK_PAGINATE_LIMIT_ARG, ##ARGS, NULL)
 
 static gboolean roomlist_cb(SlackAccount *sa, gpointer data, json_value *json, const char *error) {
 	struct roomlist_expand *expand = data;

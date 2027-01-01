@@ -3,6 +3,7 @@
 #include "slack-json.h"
 #include "slack-api.h"
 #include "slack-blist.h"
+#include "slack-thread.h"
 #include "slack-user.h"
 #include "slack-im.h"
 
@@ -26,34 +27,18 @@ static void slack_user_class_init(SlackUserClass *klass) {
 static void slack_user_init(SlackUser *self) {
 }
 
-SlackUser *slack_user_update(SlackAccount *sa, json_value *json) {
-	const char *sid = json_get_prop_strptr(json, "id");
-	if (!sid)
-		return NULL;
+SlackUser *slack_user_set(SlackAccount *sa, const char *sid, const char *name) {
 	slack_object_id id;
 	slack_object_id_set(id, sid);
+	g_warn_if_fail(name);
 
 	SlackUser *user = g_hash_table_lookup(sa->users, id);
-
-	if (json_get_prop_boolean(json, "deleted", FALSE)) {
-		if (!user)
-			return NULL;
-		if (user->object.name)
-			g_hash_table_remove(sa->user_names, user->object.name);
-		if (*user->im)
-			g_hash_table_remove(sa->ims, user->im);
-		g_hash_table_remove(sa->users, id);
-		return NULL;
-	}
 
 	if (!user) {
 		user = g_object_new(SLACK_TYPE_USER, NULL);
 		slack_object_id_copy(user->object.id, id);
 		g_hash_table_replace(sa->users, user->object.id, user);
 	}
-
-	const char *name = json_get_prop_strptr(json, "name");
-	g_warn_if_fail(name);
 
 	if (g_strcmp0(user->object.name, name)) {
 		purple_debug_misc("slack", "user %s: %s\n", sid, name);
@@ -67,11 +52,35 @@ SlackUser *slack_user_update(SlackAccount *sa, json_value *json) {
 			purple_blist_rename_buddy(user_buddy(user), user->object.name);
 	}
 
+	return user;
+}
+
+SlackUser *slack_user_update(SlackAccount *sa, json_value *json) {
+	const char *sid = json_get_prop_strptr(json, "id");
+	if (!sid)
+		return NULL;
+
+	SlackUser *user;
+
+	if (json_get_prop_boolean(json, "deleted", FALSE)) {
+		user = (SlackUser*)slack_object_hash_table_lookup(sa->users, sid);
+		if (!user)
+			return NULL;
+		if (user->object.name)
+			g_hash_table_remove(sa->user_names, user->object.name);
+		if (*user->im)
+			g_hash_table_remove(sa->ims, user->im);
+		slack_object_hash_table_remove(sa->users, sid);
+		return NULL;
+	}
+
+	user = slack_user_set(sa, sid, json_get_prop_strptr(json, "name"));
+
 	json_value *profile = json_get_prop_type(json, "profile", object);
 	if (profile) {
 		const char *display = json_get_prop_strptr1(profile, "display_name");
 		if (display)
-			serv_got_alias(sa->gc, name, display);
+			serv_got_alias(sa->gc, user->object.name, display);
 
 		const char *status = json_get_prop_strptr1(profile, "status_text") ?: json_get_prop_strptr1(profile, "current_status");
 		g_free(user->status);
@@ -111,15 +120,15 @@ static gboolean users_list_cb(SlackAccount *sa, gpointer data, json_value *json,
 
 	char *cursor = json_get_prop_strptr1(json_get_prop(json, "response_metadata"), "next_cursor");
 	if (cursor)
-		slack_api_get(sa, users_list_cb, NULL, "users.list", "presence", "false", SLACK_PAGINATE_LIMIT, "cursor", cursor, NULL);
+		slack_api_post(sa, users_list_cb, NULL, "users.list", "presence", "false", SLACK_PAGINATE_LIMIT_ARG, "cursor", cursor, NULL);
 	else
 		slack_login_step(sa);
 	return FALSE;
 }
 
 void slack_users_load(SlackAccount *sa) {
-	g_hash_table_remove_all(sa->users);
-	slack_api_get(sa, users_list_cb, NULL, "users.list", "presence", "false", SLACK_PAGINATE_LIMIT, NULL);
+	// g_hash_table_remove_all(sa->users); /* this isn't really necessary, and we'd prefer to preserve self */
+	slack_api_post(sa, users_list_cb, NULL, "users.list", "presence", "false", SLACK_PAGINATE_LIMIT_ARG, NULL);
 }
 
 struct user_retrieve {
@@ -142,12 +151,12 @@ static gboolean user_retrieve_cb(SlackAccount *sa, gpointer data, json_value *js
 
 void slack_user_retrieve(SlackAccount *sa, const char *uid, SlackUserCallback *cb, gpointer data) {
 	SlackUser *user = (SlackUser *)slack_object_hash_table_lookup(sa->users, uid);
-	if (user)
+	if (user && !uid)
 		return cb(sa, data, user);
 	struct user_retrieve *lookup = g_new(struct user_retrieve, 1);
 	lookup->cb = cb;
 	lookup->data = data;
-	slack_api_get(sa, user_retrieve_cb, lookup, "users.info", "user", uid, NULL);
+	slack_api_post(sa, user_retrieve_cb, lookup, "users.info", "user", uid, NULL);
 }
 
 static void presence_set(SlackAccount *sa, json_value *json, const char *presence) {
@@ -263,14 +272,14 @@ void slack_get_info(PurpleConnection *gc, const char *who) {
 	if (!user)
 		users_info_cb(sa, g_strdup(who), NULL, NULL);
 	else
-		slack_api_get(sa, users_info_cb, g_strdup(who), "users.info", "user", user->object.id, NULL);
+		slack_api_post(sa, users_info_cb, g_strdup(who), "users.info", "user", user->object.id, NULL);
 }
 
 static void avatar_load_next(SlackAccount *sa);
 
 static void avatar_cb(G_GNUC_UNUSED PurpleUtilFetchUrlData *fetch, gpointer data, const gchar *buf, gsize len, const gchar *error) {
 	SlackAccount *sa = data;
-	SlackUser *user = g_queue_pop_head(sa->avatar_queue);
+	SlackUser *user = g_queue_pop_head(&sa->avatar_queue);
 	g_return_if_fail(user);
 	if (error) {
 		purple_debug_warning("slack", "avatar download failed: %s\n", error);
@@ -284,7 +293,7 @@ static void avatar_cb(G_GNUC_UNUSED PurpleUtilFetchUrlData *fetch, gpointer data
 }
 
 static void avatar_load_next(SlackAccount *sa) {
-	SlackUser *user = g_queue_peek_head(sa->avatar_queue);
+	SlackUser *user = g_queue_peek_head(&sa->avatar_queue);
 	if (!user)
 		return;
 	purple_debug_misc("slack", "downloading avatar for %s\n", user->object.name);
@@ -300,11 +309,11 @@ void slack_update_avatar(SlackAccount *sa, SlackUser *user) {
 		return;
 
 	/* if nothing was on the queue being loaded, we will start a new load */
-	gboolean empty = g_queue_is_empty(sa->avatar_queue);
+	gboolean empty = g_queue_is_empty(&sa->avatar_queue);
 
 	/* increase user ref-count to be decreased in avatar_cb */
 	g_object_ref(user);
-	g_queue_push_tail(sa->avatar_queue, user);
+	g_queue_push_tail(&sa->avatar_queue, user);
 	purple_debug_misc("slack", "new avatar for %s, queueing for download.\n", user->object.name);
 	if (empty)
 		avatar_load_next(sa);
